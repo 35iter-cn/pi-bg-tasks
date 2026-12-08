@@ -104,7 +104,7 @@ Kills tasks marked `on-owner-exit` whose owner is gone, kills tasks past their d
 
 ## Waking the conversation
 
-A chat bridge runs one long-lived pi process per conversation, so a task can end either during the turn that started it or long after. Inside a relay worker (`AGENT_RELAY_PLATFORM` and `AGENT_RELAY_KEY` both set, mode not `tui`, `agent-relay` on `PATH`) `bg_run` appends a wake step to the task's own shell: when the command ends, the step runs `agent-relay schedule --in 0s --join` against the same conversation key. Relay decides what that means — if the conversation is mid-turn the result is steered into it, otherwise it starts a round on the same session. Either way the result comes back to the conversation that started the task, and the extension itself sends nothing in that mode.
+A chat bridge runs one long-lived pi process per conversation, so a task can end either during the turn that started it or long after. Inside a relay worker (`AGENT_RELAY_PLATFORM` and `AGENT_RELAY_CONVERSATION_ID` or `AGENT_RELAY_LOOP_ROUND_ID` set, mode not `tui`, `agent-relay` on `PATH`) `bg_run` appends a wake step to the task's own shell: when the command ends, the step runs `agent-relay schedule --name … --in 0s --join` with the prompt on stdin. The target comes from the inherited row-id env — there is no `--key` / `--conversation` on the command line. Relay decides what that means — if the conversation is mid-turn the result is steered into it, otherwise it starts a round on the same session. Either way the result comes back to the conversation that started the task, and the extension itself sends nothing in that mode.
 
 | Situation | Behaviour |
 |---|---|
