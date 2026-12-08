@@ -39,7 +39,12 @@ function scenario(body: string, out: object, env?: Record<string, string>) {
 		await Bun.write(${JSON.stringify(OUT)}, JSON.stringify({ ...(${JSON.stringify(out)}), ...result, sent }));
 	`,
 	);
-	const run = spawnSync("bun", [LOADER], { encoding: "utf8", timeout: 30_000, env: { ...process.env, BG_RUN_DIR: dir, ...env } });
+	// Scenarios are hermetic: a test that runs inside a relay session inherits AGENT_RELAY_KEY /
+	// AGENT_RELAY_PLATFORM, and any bg_run it makes would then schedule a real wake round against
+	// the real daemon — the completion message lands in the developer's conversation. Strip the
+	// relay identity unless the scenario asks for it.
+	const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("AGENT_RELAY_")));
+	const run = spawnSync("bun", [LOADER], { encoding: "utf8", timeout: 30_000, env: { ...baseEnv, BG_RUN_DIR: dir, ...env } });
 	if (run.status !== 0) throw new Error(`scenario failed: ${run.stderr}`);
 	const dumped = JSON.parse(readFileSync(OUT, "utf8"));
 	rmSync(OUT, { force: true });
