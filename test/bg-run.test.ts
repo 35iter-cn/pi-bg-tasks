@@ -564,7 +564,7 @@ test("TC-BW1 a task that outlives its job schedules one wake round into the same
 	);
 	await new Promise((res) => setTimeout(res, 4500));
 	const record = readFileSync(w.record, "utf8");
-	assert.match(record, new RegExp(`^argv schedule --platform fake --key th-wake --name bg-${started.id} --in 0s --join$`, "m"));
+	assert.match(record, new RegExp(`^argv schedule --key th-wake --name bg-${started.id} --in 0s --join$`, "m"));
 	assert.match(record, new RegExp(`后台任务 wake-me \\(${started.id}\\) 已结束（rc=0，耗时 \\d+s`));
 	assert.doesNotMatch(record, /这不是用户发言|上一轮 job 退出之后/);
 	assert.match(record, /bg_tail [0-9a-f]{8}/);
@@ -589,7 +589,7 @@ test("TC-BW2 a task that ends while its job is still alive is still reported, an
 	);
 	assert.match(r.receipt, /wake=on/);
 	const record = readFileSync(w.record, "utf8");
-	assert.match(record, new RegExp(`^argv schedule --platform fake --key th-wake --name bg-${r.id} --in 0s --join$`, "m"));
+	assert.match(record, new RegExp(`^argv schedule --key th-wake --name bg-${r.id} --in 0s --join$`, "m"));
 	assert.equal(wakeFileOf(w.bg, r.id), "0");
 	assert.equal(ledgerOf(w.bg, r.id).wake, "on");
 });

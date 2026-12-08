@@ -193,7 +193,6 @@ function wakeReceipt(wake: WakeDecision): string {
 function wakeShell(input: {
 	id: string;
 	name: string;
-	platform: string;
 	key: string;
 	logPath: string;
 	wakeFile: string;
@@ -207,7 +206,6 @@ function wakeShell(input: {
 		`task_log=${q(input.logPath)}`,
 		`task_wake_file=${q(input.wakeFile)}`,
 		`task_wake_name=${q(`bg-${input.id}`)}`,
-		`task_platform=${q(input.platform)}`,
 		`task_key=${q(input.key)}`,
 		`task_start=${input.startedSeconds}`,
 		"retry_pause=${BG_RUN_WAKE_RETRY_SECONDS:-20}",
@@ -230,7 +228,7 @@ function wakeShell(input: {
 		"  fi",
 		"  i=0",
 		"  while :; do",
-		"    out=$(printf '%s\\n' \"$prompt\" | timeout \"$cli_seconds\" agent-relay schedule --platform \"$task_platform\" --key \"$task_key\" --name \"$task_wake_name\" --in 0s --join 2>&1)",
+		"    out=$(printf '%s\\n' \"$prompt\" | timeout \"$cli_seconds\" agent-relay schedule --key \"$task_key\" --name \"$task_wake_name\" --in 0s --join 2>&1)",
 		"    rcx=$?",
 		"    printf 'wake: rc=%s %s\\n' \"$rcx\" \"$out\" >> \"$task_log\"",
 		'    [ "$rcx" = 1 ] && [ "$i" -lt 2 ] || break',
