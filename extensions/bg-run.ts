@@ -164,16 +164,21 @@ function commandInPath(name: string): boolean {
 	return false;
 }
 
-function relayIdentity(): { platform: string; key: string } {
-	return { platform: process.env.AGENT_RELAY_PLATFORM ?? "", key: process.env.AGENT_RELAY_KEY ?? "" };
+/** relay 本轮身份：平台 + 行 id（conversation 或 loop round，二选一）。目标不再经 CLI 传。 */
+function relayIdentity(): { platform: string; hasRow: boolean } {
+	const platform = process.env.AGENT_RELAY_PLATFORM ?? "";
+	const conversationId = String(process.env.AGENT_RELAY_CONVERSATION_ID ?? "").trim();
+	const loopRoundId = String(process.env.AGENT_RELAY_LOOP_ROUND_ID ?? "").trim();
+	const hasRow = conversationId !== "" || loopRoundId !== "";
+	return { platform, hasRow };
 }
 
 const WAKE_UNAVAILABLE = "PATH 里没有 agent-relay";
 const WAKE_NO_KEY = "缺少会话标识";
 
 function resolveWake(requested: boolean | undefined): WakeDecision {
-	const { platform, key } = relayIdentity();
-	const hasSession = platform !== "" && key !== "";
+	const { platform, hasRow } = relayIdentity();
+	const hasSession = platform !== "" && hasRow;
 	const reachable = commandInPath(RELAY_CLI);
 	if (requested === false) return { state: "off", note: "" };
 	if (requested === true) {
@@ -193,13 +198,13 @@ function wakeReceipt(wake: WakeDecision): string {
 function wakeShell(input: {
 	id: string;
 	name: string;
-	platform: string;
-	key: string;
 	logPath: string;
 	wakeFile: string;
 	startedSeconds: number;
 }): string {
 	const q = shellQuote;
+	// 目标会话/轮次已在本进程 env（AGENT_RELAY_CONVERSATION_ID 或 LOOP_ROUND_ID）；
+	// 子 shell 继承它，schedule 不再吃 --key / --conversation / --platform。
 	return [
 		"",
 		`task_name=${q(input.name)}`,
@@ -207,8 +212,6 @@ function wakeShell(input: {
 		`task_log=${q(input.logPath)}`,
 		`task_wake_file=${q(input.wakeFile)}`,
 		`task_wake_name=${q(`bg-${input.id}`)}`,
-		`task_platform=${q(input.platform)}`,
-		`task_key=${q(input.key)}`,
 		`task_start=${input.startedSeconds}`,
 		"retry_pause=${BG_RUN_WAKE_RETRY_SECONDS:-20}",
 		"cli_seconds=${BG_RUN_WAKE_CLI_SECONDS:-20}",
@@ -230,7 +233,7 @@ function wakeShell(input: {
 		"  fi",
 		"  i=0",
 		"  while :; do",
-		"    out=$(printf '%s\\n' \"$prompt\" | timeout \"$cli_seconds\" agent-relay schedule --platform \"$task_platform\" --key \"$task_key\" --name \"$task_wake_name\" --in 0s --join 2>&1)",
+		"    out=$(printf '%s\\n' \"$prompt\" | timeout \"$cli_seconds\" agent-relay schedule --name \"$task_wake_name\" --in 0s --join 2>&1)",
 		"    rcx=$?",
 		"    printf 'wake: rc=%s %s\\n' \"$rcx\" \"$out\" >> \"$task_log\"",
 		'    [ "$rcx" = 1 ] && [ "$i" -lt 2 ] || break',
@@ -669,7 +672,6 @@ export default function (pi: ExtensionAPI) {
 					? wakeShell({
 							id,
 							name,
-							...relayIdentity(),
 							logPath,
 							wakeFile: wakePath(id),
 							startedSeconds: Math.floor(startedAt / 1000),

@@ -94,7 +94,7 @@ pi update --extensions
 
 ## 跨 worker 唤醒
 
-聊天桥一轮一个 pi 进程,所以这一轮起的任务经常在进程退出之后才结束。在 relay worker 里(`AGENT_RELAY_PLATFORM` 与 `AGENT_RELAY_KEY` 都在、模式不是 `tui`、`PATH` 里有 `agent-relay`),`bg_run` 会给任务的 shell 尾部加一段唤醒步骤:命令结束时用 `/proc/<owner>/stat` 第 22 字段与启动时记下的 starttime 比对,属主已退出就对这个会话 key 执行 `agent-relay schedule --in 0s`;排上的这一轮续同一个 session,把结果带回会话。
+聊天桥一轮一个 pi 进程,所以这一轮起的任务经常在进程退出之后才结束。在 relay worker 里(`AGENT_RELAY_PLATFORM` 与 `AGENT_RELAY_CONVERSATION_ID` 或 `AGENT_RELAY_LOOP_ROUND_ID` 都在、模式不是 `tui`、`PATH` 里有 `agent-relay`),`bg_run` 会给任务的 shell 尾部加一段唤醒步骤:命令结束时执行 `agent-relay schedule --name … --in 0s --join`,目标来自继承的行 id 环境变量,不在命令行传 `--key` / `--conversation`;排上的这一轮续同一个 session,把结果带回会话。
 
 | 情形 | 行为 |
 |---|---|

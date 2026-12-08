@@ -39,7 +39,10 @@ function scenario(body: string, out: object, env?: Record<string, string>) {
 		await Bun.write(${JSON.stringify(OUT)}, JSON.stringify({ ...(${JSON.stringify(out)}), ...result, sent }));
 	`,
 	);
-	const run = spawnSync("bun", [LOADER], { encoding: "utf8", timeout: 30_000, env: { ...process.env, BG_RUN_DIR: dir, ...env } });
+	// Hermetic: strip inherited AGENT_RELAY_* so a suite run inside a real relay turn
+	// cannot schedule a live wake. Scenarios that need identity pass it in `env`.
+	const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("AGENT_RELAY_")));
+	const run = spawnSync("bun", [LOADER], { encoding: "utf8", timeout: 30_000, env: { ...baseEnv, BG_RUN_DIR: dir, ...env } });
 	if (run.status !== 0) throw new Error(`scenario failed: ${run.stderr}`);
 	const dumped = JSON.parse(readFileSync(OUT, "utf8"));
 	rmSync(OUT, { force: true });
@@ -99,7 +102,7 @@ test("start receipt is identical in tui and print", () => {
 		await bgStop(run.details.id);
 		`,
 			{},
-			{ AGENT_RELAY_PLATFORM: "", AGENT_RELAY_KEY: "" },
+			{ AGENT_RELAY_PLATFORM: "", AGENT_RELAY_CONVERSATION_ID: "" },
 		);
 	const tui = receipt("tui");
 	const print = receipt("print");
@@ -551,7 +554,7 @@ const wakeFileOf = (bg: string, id: string) => {
 };
 
 test("TC-BW1 a task that outlives its job schedules one wake round into the same conversation", { timeout: 60_000 }, async () => {
-	const w = wakeFixture({ AGENT_RELAY_PLATFORM: "fake", AGENT_RELAY_KEY: "th-wake" });
+	const w = wakeFixture({ AGENT_RELAY_PLATFORM: "fake", AGENT_RELAY_CONVERSATION_ID: "42" });
 	w.env.PATH = `${w.bin}:${process.env.PATH ?? ""}`;
 	const started = scenario(
 		`
@@ -564,7 +567,7 @@ test("TC-BW1 a task that outlives its job schedules one wake round into the same
 	);
 	await new Promise((res) => setTimeout(res, 4500));
 	const record = readFileSync(w.record, "utf8");
-	assert.match(record, new RegExp(`^argv schedule --platform fake --key th-wake --name bg-${started.id} --in 0s --join$`, "m"));
+	assert.match(record, new RegExp(`^argv schedule --name bg-${started.id} --in 0s --join$`, "m"));
 	assert.match(record, new RegExp(`后台任务 wake-me \\(${started.id}\\) 已结束（rc=0，耗时 \\d+s`));
 	assert.doesNotMatch(record, /这不是用户发言|上一轮 job 退出之后/);
 	assert.match(record, /bg_tail [0-9a-f]{8}/);
@@ -575,7 +578,7 @@ test("TC-BW1 a task that outlives its job schedules one wake round into the same
 });
 
 test("TC-BW2 a task that ends while its job is still alive is still reported, and relay merges it", { timeout: 60_000 }, async () => {
-	const w = wakeFixture({ PATH: BARE_PATH, AGENT_RELAY_PLATFORM: "fake", AGENT_RELAY_KEY: "th-wake" });
+	const w = wakeFixture({ PATH: BARE_PATH, AGENT_RELAY_PLATFORM: "fake", AGENT_RELAY_CONVERSATION_ID: "42" });
 	w.env.PATH = `${w.bin}:${BARE_PATH}`;
 	const r = scenario(
 		`
@@ -589,13 +592,13 @@ test("TC-BW2 a task that ends while its job is still alive is still reported, an
 	);
 	assert.match(r.receipt, /wake=on/);
 	const record = readFileSync(w.record, "utf8");
-	assert.match(record, new RegExp(`^argv schedule --platform fake --key th-wake --name bg-${r.id} --in 0s --join$`, "m"));
+	assert.match(record, new RegExp(`^argv schedule --name bg-${r.id} --in 0s --join$`, "m"));
 	assert.equal(wakeFileOf(w.bg, r.id), "0");
 	assert.equal(ledgerOf(w.bg, r.id).wake, "on");
 });
 
 test("TC-BW3 wakeOnExit false keeps the conversation out of it", { timeout: 60_000 }, async () => {
-	const w = wakeFixture({ AGENT_RELAY_PLATFORM: "fake", AGENT_RELAY_KEY: "th-wake" });
+	const w = wakeFixture({ AGENT_RELAY_PLATFORM: "fake", AGENT_RELAY_CONVERSATION_ID: "42" });
 	w.env.PATH = `${w.bin}:${process.env.PATH ?? ""}`;
 	const started = scenario(
 		`
@@ -614,7 +617,7 @@ test("TC-BW3 wakeOnExit false keeps the conversation out of it", { timeout: 60_0
 });
 
 test("TC-BW4 an interactive session neither wakes nor logs a wake line", { timeout: 60_000 }, async () => {
-	const w = wakeFixture({ PATH: BARE_PATH, AGENT_RELAY_PLATFORM: "", AGENT_RELAY_KEY: "" });
+	const w = wakeFixture({ PATH: BARE_PATH, AGENT_RELAY_PLATFORM: "", AGENT_RELAY_CONVERSATION_ID: "" });
 	w.env.PATH = `${w.bin}:${process.env.PATH ?? ""}`;
 	const started = scenario(
 		`
@@ -634,7 +637,7 @@ test("TC-BW4 an interactive session neither wakes nor logs a wake line", { timeo
 });
 
 test("TC-BW5 no agent-relay on PATH is reported at once and skipped at exit", { timeout: 60_000 }, async () => {
-	const w = wakeFixture({ PATH: BARE_PATH, AGENT_RELAY_PLATFORM: "fake", AGENT_RELAY_KEY: "th-wake" });
+	const w = wakeFixture({ PATH: BARE_PATH, AGENT_RELAY_PLATFORM: "fake", AGENT_RELAY_CONVERSATION_ID: "42" });
 	const started = scenario(
 		`
 		${startSession("print", "sess-nocli")}
@@ -653,7 +656,7 @@ test("TC-BW5 no agent-relay on PATH is reported at once and skipped at exit", { 
 });
 
 test("TC-BW6 a CLI that disappears before the task ends records cli-missing", { timeout: 60_000 }, async () => {
-	const w = wakeFixture({ PATH: BARE_PATH, AGENT_RELAY_PLATFORM: "fake", AGENT_RELAY_KEY: "th-wake" });
+	const w = wakeFixture({ PATH: BARE_PATH, AGENT_RELAY_PLATFORM: "fake", AGENT_RELAY_CONVERSATION_ID: "42" });
 	const cli = join(w.bin, "agent-relay");
 	w.env.PATH = `${w.bin}:${BARE_PATH}`;
 	const started = scenario(
@@ -677,7 +680,7 @@ test("TC-BW6 a CLI that disappears before the task ends records cli-missing", { 
 });
 
 test("TC-BW7 a down daemon is retried three times, a refusal is not", { timeout: 60_000 }, async () => {
-	const down = wakeFixture({ PATH: BARE_PATH, AGENT_RELAY_PLATFORM: "fake", AGENT_RELAY_KEY: "th-wake", BG_RUN_WAKE_RETRY_SECONDS: "1", FAKE_RC: "1" });
+	const down = wakeFixture({ PATH: BARE_PATH, AGENT_RELAY_PLATFORM: "fake", AGENT_RELAY_CONVERSATION_ID: "42", BG_RUN_WAKE_RETRY_SECONDS: "1", FAKE_RC: "1" });
 	down.env.PATH = `${down.bin}:${BARE_PATH}`;
 	const first = scenario(
 		`
@@ -694,7 +697,7 @@ test("TC-BW7 a down daemon is retried three times, a refusal is not", { timeout:
 	assert.equal(downLog.match(/^wake: rc=1 /gm)?.length, 3);
 	assert.match(downLog, /wake: daemon-down/);
 
-	const refused = wakeFixture({ PATH: BARE_PATH, AGENT_RELAY_PLATFORM: "fake", AGENT_RELAY_KEY: "th-wake", BG_RUN_WAKE_RETRY_SECONDS: "1", FAKE_RC: "3", FAKE_STDERR: "refused: name-taken" });
+	const refused = wakeFixture({ PATH: BARE_PATH, AGENT_RELAY_PLATFORM: "fake", AGENT_RELAY_CONVERSATION_ID: "42", BG_RUN_WAKE_RETRY_SECONDS: "1", FAKE_RC: "3", FAKE_STDERR: "refused: name-taken" });
 	refused.env.PATH = `${refused.bin}:${BARE_PATH}`;
 	const second = scenario(
 		`
