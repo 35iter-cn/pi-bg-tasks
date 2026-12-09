@@ -715,3 +715,115 @@ test("TC-BW7 a down daemon is retried three times, a refusal is not", { timeout:
 	assert.match(refusedLog, /refused: name-taken/);
 	assert.match(refusedLog, /wake: refused/);
 });
+
+test("bg_list id= returns that one task and rejects an ambiguous prefix", { timeout: 30_000 }, async () => {
+	const r = scenario(
+		`
+		${startSession("print")}
+		const a = await bgRun({ command: "sleep 20", name: "alpha", timeoutSeconds: 60 });
+		const b = await bgRun({ command: "sleep 20", name: "beta", timeoutSeconds: 60 });
+		await new Promise(res => setTimeout(res, 300));
+		const one = await tools.get("bg_list").execute("call", { id: a.details.id });
+		const whole = await tools.get("bg_list").execute("call", {});
+		const missing = await tools.get("bg_list").execute("call", { id: "deadbeef" });
+		result = { one: one.content[0].text, whole: whole.content[0].text, missing: missing.content[0].text };
+		await bgStop(a.details.id);
+		await bgStop(b.details.id);
+		`,
+		{},
+	);
+	assert.match(r.one, /alpha/);
+	assert.doesNotMatch(r.one, /beta/);
+	assert.match(r.whole, /alpha/);
+	assert.match(r.whole, /beta/);
+	assert.match(r.missing, /No task found for id deadbeef/);
+});
+
+test("bg_list hides finished tasks from other sessions unless all=true", { timeout: 60_000 }, async () => {
+	const dir = join(tmpdir(), `bg-test-scope-${process.pid}-${Date.now()}`);
+	mkdirSync(dir, { recursive: true });
+	const first = scenario(
+		`
+		${startSession("print", "sess-a")}
+		const run = await bgRun({ command: "sleep 1; echo done-scope", name: "scope", timeoutSeconds: 30 });
+		result = { id: run.details.id };
+		`,
+		{},
+		{ BG_RUN_DIR: dir },
+	);
+	await new Promise((res) => setTimeout(res, 2500));
+	const other = scenario(
+		`
+		${startSession("print", "sess-b")}
+		const def = await tools.get("bg_list").execute("call", {});
+		const all = await tools.get("bg_list").execute("call", { all: true });
+		result = { def: def.content[0].text, all: all.content[0].text };
+		`,
+		{},
+		{ BG_RUN_DIR: dir },
+	);
+	assert.doesNotMatch(other.def, new RegExp(first.id));
+	assert.match(other.all, new RegExp(first.id));
+	const own = scenario(
+		`
+		${startSession("print", "sess-a")}
+		const def = await tools.get("bg_list").execute("call", {});
+		result = { def: def.content[0].text };
+		`,
+		{},
+		{ BG_RUN_DIR: dir },
+	);
+	assert.match(own.def, new RegExp(first.id));
+});
+
+test("bg_list keeps a running task from another session in the default scope", { timeout: 30_000 }, async () => {
+	const r = scenario(
+		`
+		const { spawn } = await import("node:child_process");
+		const fs = await import("node:fs");
+		const proc = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
+		const id = "ccccdddd";
+		const ledger = {
+			id, name: "other-session-service", command: "sleep 30", logPath: dir + "/" + id + ".log",
+			pid: proc.pid, pgid: proc.pid, startedAt: Date.now(), deadlineAt: Date.now() + 60000, timeoutSeconds: 60,
+			mode: "print", sessionKey: "other-sess", reapPolicy: "deadline",
+			owner: { pid: proc.pid, mode: "print", sessionKey: "other-sess" },
+			status: "running", exitCode: null, signal: null, finishedAt: null, notified: false,
+		};
+		fs.writeFileSync(dir + "/" + id + ".json", JSON.stringify(ledger));
+		${startSession("print", "sess-now")}
+		const list = await tools.get("bg_list").execute("call", {});
+		result = { text: list.content[0].text, pid: proc.pid };
+		try { process.kill(-proc.pid, "SIGKILL"); } catch {}
+		`,
+		{},
+	);
+	assert.match(r.text, /ccccdddd/);
+	assert.match(r.text, /other-session-service/);
+});
+
+test("bg_list caps the listing and says how many it withheld", { timeout: 30_000 }, async () => {
+	const r = scenario(
+		`
+		const fs = await import("node:fs");
+		for (let i = 0; i < 30; i++) {
+			const id = String(i).padStart(8, "0");
+			fs.writeFileSync(dir + "/" + id + ".json", JSON.stringify({
+				id, name: "job" + i, command: "true", logPath: dir + "/" + id + ".log",
+				pid: 4000000 + i, startedAt: Date.now() - i * 1000, deadlineAt: 0, timeoutSeconds: 60,
+				mode: "print", sessionKey: "sess-cap", reapPolicy: "deadline",
+				status: "exited", exitCode: 0, signal: null, finishedAt: Date.now(), notified: true,
+			}));
+		}
+		${startSession("print", "sess-cap")}
+		const list = await tools.get("bg_list").execute("call", {});
+		result = { text: list.content[0].text };
+		`,
+		{},
+	);
+	const rows = r.text.split("\n").filter((line) => /^[0-9a-f]{8}  /.test(line));
+	assert.equal(rows.length, 20);
+	assert.match(r.text, /30 task\(s\)/);
+	assert.match(r.text, /… 10 more not shown/);
+	assert.match(r.text, /all=true/);
+});
