@@ -23,7 +23,7 @@ pi's built-in `bash` tool blocks the agent until the command exits. For dev serv
 | `bg_run` | Start a command in the background, get an id and log path immediately |
 | `bg_tail` | (Fallback) read a task's status and recent output |
 | `bg_stop` | Stop a task — this session's, or an orphan from an earlier one (kills the whole process group) |
-| `bg_list` | List tasks on this machine, including ones started by sessions that are already gone |
+| `bg_list` | List this session's tasks, plus any still running or orphaned from earlier sessions |
 | `bg_gc` | Reap tasks whose owning session is gone or whose deadline passed |
 
 When a task exits and a session can still receive messages, the extension pushes one with the last 4 KB of output and triggers a turn — the agent sees the result without being asked.
@@ -90,9 +90,13 @@ A repeat read returns only what the task appended since the last read, or says t
 
 | Parameter | Type | Description |
 |---|---|---|
+| `id` | string, optional | Return that one task instead of a list |
+| `all` | boolean, optional | Also list finished tasks from other sessions |
 | `orphans` | boolean, optional | Only list tasks whose owning session is gone |
 
 Newest first, with status, reap policy, age, whether the owner is still alive, and the log path.
+
+The default scope is this session's tasks plus every task still running or orphaned from an earlier session — enough to spot a process holding a port, without replaying a week of other sessions' finished jobs. Finished tasks from other sessions need `all`. The listing is capped at 20 rows; the footer says how many were withheld.
 
 ### `bg_gc`
 

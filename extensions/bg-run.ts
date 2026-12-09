@@ -26,6 +26,8 @@ const MAX_TIMEOUT_SECONDS = 86400;
 const NOTIFY_TAIL_BYTES = 4096;
 const KILL_GRACE_MS = 1_000;
 const LEDGER_RETENTION_MS = 7 * 24 * 3600 * 1000;
+// A finished task is only worth a line when it is still the caller's business.
+const LIST_CAP = 20;
 const WAKE_TAIL_BYTES = 2000;
 const RELAY_CLI = "agent-relay";
 
@@ -288,6 +290,12 @@ const BgStopParams = Type.Object({
 });
 
 const BgListParams = Type.Object({
+	id: Type.Optional(
+		Type.String({ description: "Task id or unambiguous prefix; returns that one task instead of a list" }),
+	),
+	all: Type.Optional(
+		Type.Boolean({ description: "Also list finished tasks from other sessions; the default omits them" }),
+	),
 	orphans: Type.Optional(
 		Type.Boolean({ description: "Only show tasks whose owning session is gone (orphans)" }),
 	),
@@ -645,10 +653,11 @@ export default function (pi: ExtensionAPI) {
 		name: "bg_run",
 		label: "Background Run",
 		promptSnippet:
-			"Run a command outside the turn: builds, tests, servers, watchers, dev processes",
+			"Run a command outside the turn: builds, tests, servers, watchers, dev processes, long transfers",
 		promptGuidelines: [
-			"Run anything that may exceed ~10 seconds, or whose duration is unknown, with bg_run; foreground bash only for commands that finish on their own.",
-			"Never run a server, watcher or dev process in foreground bash: it blocks the turn until it exits. Start it with bg_run instead.",
+			"Foreground bash is for reading output you need before your next decision. Anything else — a duration over ~10 seconds, an unknown duration, or a result that only matters once the command has finished — goes to bg_run.",
+			"Never wrap long work in a foreground `timeout`: it blocks the turn, and a turn that ends takes the work with it. bg_run's timeoutSeconds is the same guard that outlives the turn.",
+			"Never start a server or watcher in foreground bash: bg_tail can only read a task bg_run started, so a foreground server has no log and no readiness check.",
 			"Readiness comes from the bg_run task's own log: bg_tail it right after starting. If the log carries no readiness line, probe the port or URL once with a bounded command. Never wait for a server's exit.",
 			"Never split a bg_run service start and its readiness check across two calls of one batch: a batch runs in order, so the check never starts.",
 		],
@@ -766,7 +775,7 @@ export default function (pi: ExtensionAPI) {
 		promptSnippet: "Read the status and log tail of a task started with bg_run — the readiness check for a service",
 		promptGuidelines: [
 			"Check a bg_run task by id with bg_tail instead of re-running the command or scanning processes: its log is the record that survives the owning session.",
-			"Read a bg_run task's log once to judge progress or readiness, then carry on: for a finite job the completion bg_run pushes is the only exit event.",
+			"Never poll with `sleep` or repeated bg_tail: read a task's log once to judge progress or readiness, then carry on — for a finite job the completion bg_run pushes is the only exit event.",
 		],
 		description:
 			"Read a task started with bg_run by id: its status, the time left before its deadline, and the end of its log (default last 4 KB, up to 64 KB). A finished task's result is pushed by bg_run; a repeat read returns only what was appended since the last read, or says there is none.",
@@ -937,17 +946,32 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool<typeof BgListParams, { ids: string[] }>({
 		name: "bg_list",
 		label: "Background List",
-		promptSnippet: "List bg_run tasks on this machine, including ones from earlier sessions — check before starting a duplicate service",
+		promptSnippet: "List bg_run tasks — this session's, plus any still running or orphaned from earlier sessions",
 		promptGuidelines: [
-			"Run bg_list before starting a service: a task from an earlier session may still hold the port, and the second start fails on bind.",
+			"Run bg_list before starting a service: a task from an earlier session may still hold the port, and the second start fails on bind. The default scope already covers those.",
+			"Narrow bg_list with id= for one task instead of reading the whole list.",
 		],
 		description:
-			"List every bg_run task recorded on this machine, newest first: id, state, reap policy, age, whether the owning session is still alive, and the log path. orphans=true narrows the list to tasks whose owning session is gone.",
+			"List bg_run tasks, newest first: id, state, reap policy, age, whether the owning session is still alive, and the log path. The default scope is this session's tasks plus every task still running or orphaned from an earlier session. id= returns one task; all=true also includes finished tasks from other sessions; orphans=true narrows to tasks whose owning session is gone.",
 		parameters: BgListParams,
 		async execute(_toolCallId, params: Static<typeof BgListParams>) {
+			if (params.id) {
+				const resolved = resolveTask(params.id);
+				if (resolved.candidates) {
+					return { content: [{ type: "text", text: `Ambiguous id prefix; candidates: ${resolved.candidates.join(", ")} — pass a longer prefix.` }], details: { ids: resolved.candidates } };
+				}
+				const single =
+					(resolved.fileId ? readLedger(resolved.fileId) : undefined) ??
+					(resolved.task ? ledgerFromTask(resolved.task) : undefined);
+				const text = single
+					? formatLedgerLine(single)
+					: `No task found for id ${params.id}`;
+				return { content: [{ type: "text", text }], details: { ids: single ? [single.id] : [] } };
+			}
+
 			const ledgers = listLedgers();
 			const rows: string[] = [];
-			let count = 0;
+			let withheld = 0;
 			for (const ledger of ledgers) {
 				const ownerAlive = pidAlive(ledger.owner?.pid, ledger.owner?.startTicks);
 				const alive = pidAlive(ledger.pgid ?? ledger.pid, ledger.startTicks);
@@ -957,12 +981,23 @@ export default function (pi: ExtensionAPI) {
 					const age = Date.now() - ledger.startedAt;
 					if (age > LEDGER_RETENTION_MS) continue;
 				}
+				if (!params.orphans && !params.all && ledger.status !== "running") {
+					const own = !currentSessionKey || !ledger.sessionKey || ledger.sessionKey === currentSessionKey;
+					if (!own) {
+						withheld += 1;
+						continue;
+					}
+				}
 				rows.push(formatLedgerLine(ledger));
-				count += 1;
 			}
-			const header = count === 0 ? "No background tasks." : `${count} task(s):\n`;
+			const shown = rows.length > LIST_CAP ? rows.slice(0, LIST_CAP) : rows;
+			const hidden = rows.length - shown.length + withheld;
+			const header = shown.length === 0 ? "No background tasks." : `${rows.length} task(s):\n`;
+			const footer = hidden > 0
+				? `\n… ${hidden} more not shown; narrow with id=, or all=true to include finished tasks from other sessions.`
+				: "";
 			return {
-				content: [{ type: "text", text: header + rows.join("\n") }],
+				content: [{ type: "text", text: header + shown.join("\n") + footer }],
 				details: { ids: ledgers.map((l) => l.id) },
 			};
 		},
@@ -972,8 +1007,11 @@ export default function (pi: ExtensionAPI) {
 		name: "bg_gc",
 		label: "Background Collect",
 		promptSnippet: "Reap bg_run tasks nobody owns any more: owner gone or deadline passed",
+		promptGuidelines: [
+			"Run bg_gc after bg_list shows a task it should have reaped: session start already sweeps on-owner-exit orphans, so a second sweep is for what that missed.",
+		],
 		description:
-			"Reap bg_run tasks that nobody owns any more: kill tasks marked on-owner-exit whose owning session is gone, kill tasks past their deadline, and mark vanished processes as lost. Session start already reaps what it can, so this is for what that sweep could not reach. dryRun reports without killing.",
+			"Reap bg_run tasks that nobody owns any more: kill tasks marked on-owner-exit whose owning session is gone, kill tasks past their deadline, and mark vanished processes as lost.",
 		parameters: BgGcParams,
 		async execute(_toolCallId, params: Static<typeof BgGcParams>) {
 			const actions: string[] = [];
