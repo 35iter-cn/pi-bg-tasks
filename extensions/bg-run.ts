@@ -653,12 +653,11 @@ export default function (pi: ExtensionAPI) {
 		name: "bg_run",
 		label: "Background Run",
 		promptSnippet:
-			"Run a command outside the turn: builds, tests, servers, watchers, dev processes",
+			"Run a command outside the turn: builds, tests, servers, watchers, dev processes, long transfers",
 		promptGuidelines: [
-			"Run anything that may exceed ~10 seconds, or whose duration is unknown, with bg_run; foreground bash only for commands that finish on their own.",
-			"A foreground bash call is for reading output you need before your next decision. When a result only matters once the command has finished, start it with bg_run and act on the message its completion pushes.",
+			"Foreground bash is for reading output you need before your next decision. Anything else — a duration over ~10 seconds, an unknown duration, or a result that only matters once the command has finished — goes to bg_run.",
 			"Never wrap long work in a foreground `timeout`: it blocks the turn, and a turn that ends takes the work with it. bg_run's timeoutSeconds is the same guard that outlives the turn.",
-			"Never run a server, watcher or dev process in foreground bash: it blocks the turn until it exits. Start it with bg_run instead.",
+			"Never start a server or watcher in foreground bash: bg_tail can only read a task bg_run started, so a foreground server has no log and no readiness check.",
 			"Readiness comes from the bg_run task's own log: bg_tail it right after starting. If the log carries no readiness line, probe the port or URL once with a bounded command. Never wait for a server's exit.",
 			"Never split a bg_run service start and its readiness check across two calls of one batch: a batch runs in order, so the check never starts.",
 		],
@@ -1008,8 +1007,11 @@ export default function (pi: ExtensionAPI) {
 		name: "bg_gc",
 		label: "Background Collect",
 		promptSnippet: "Reap bg_run tasks nobody owns any more: owner gone or deadline passed",
+		promptGuidelines: [
+			"Run bg_gc after bg_list shows a task it should have reaped: session start already sweeps on-owner-exit orphans, so a second sweep is for what that missed.",
+		],
 		description:
-			"Reap bg_run tasks that nobody owns any more: kill tasks marked on-owner-exit whose owning session is gone, kill tasks past their deadline, and mark vanished processes as lost. Session start already reaps what it can, so this is for what that sweep could not reach. dryRun reports without killing.",
+			"Reap bg_run tasks that nobody owns any more: kill tasks marked on-owner-exit whose owning session is gone, kill tasks past their deadline, and mark vanished processes as lost.",
 		parameters: BgGcParams,
 		async execute(_toolCallId, params: Static<typeof BgGcParams>) {
 			const actions: string[] = [];

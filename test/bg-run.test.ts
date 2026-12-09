@@ -827,3 +827,44 @@ test("bg_list caps the listing and says how many it withheld", { timeout: 30_000
 	assert.match(r.text, /… 10 more not shown/);
 	assert.match(r.text, /all=true/);
 });
+
+test("every guideline names the tool it governs", { timeout: 30_000 }, async () => {
+	const r = scenario(
+		`result = { all: Object.fromEntries([...tools.entries()].map(([n, t]) => [n, t.promptGuidelines ?? []])) }`,
+		{},
+	);
+	const names = ["bg_run", "bg_tail", "bg_stop", "bg_list", "bg_gc", "bash"];
+	let count = 0;
+	for (const [tool, guidelines] of Object.entries(r.all)) {
+		for (const guideline of guidelines) {
+			count += 1;
+			const named = names.filter((n) => guideline.toLowerCase().includes(n));
+			assert.ok(named.length > 0, `${tool}: guideline names no tool — ${guideline}`);
+		}
+	}
+	assert.ok(count >= 10, `expected the guideline set to be populated, saw ${count}`);
+});
+
+test("bg_run states one foreground criterion covering duration, unknown duration and late results", { timeout: 30_000 }, async () => {
+	const r = scenario(
+		`result = { guidelines: tools.get("bg_run").promptGuidelines ?? [] }`,
+		{},
+	);
+	const criteria = r.guidelines.filter((g: string) => /~10 seconds/.test(g));
+	assert.equal(criteria.length, 1, "the duration threshold must appear in exactly one rule");
+	const merged = criteria[0];
+	assert.match(merged, /unknown duration/);
+	assert.match(merged, /only matters once the command has finished/);
+	assert.match(merged, /before your next decision/);
+});
+
+test("bg_gc carries the when-to-run policy in its guidelines, not its description", { timeout: 30_000 }, async () => {
+	const r = scenario(
+		`result = { desc: tools.get("bg_gc").description, guidelines: tools.get("bg_gc").promptGuidelines ?? [] }`,
+		{},
+	);
+	assert.ok(r.guidelines.length > 0, "bg_gc needs a guideline naming bg_gc");
+	assert.match(r.guidelines.join(" "), /bg_list/);
+	assert.doesNotMatch(r.desc, /session start/i);
+	assert.doesNotMatch(r.desc, /could not reach/);
+});
