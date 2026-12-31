@@ -1,12 +1,12 @@
 # AGENTS.md
 
-`pi-bg-tasks` 的 agent 配置仓：五个自定义工具，加一段注入系统提示词的文本。
+`pi-bg-tasks` 的 agent 配置仓：四个自定义工具，加一段注入系统提示词的文本。
 
 ## 结构
 
 | 路径 | 用途 |
 | --- | --- |
-| `extensions/bg-run.ts` | 五个工具的唯一真源：`bg_run` / `bg_tail` / `bg_stop` / `bg_list` / `bg_gc`，以及注入提示词的 snippet、guideline、description |
+| `extensions/bg-run.ts` | 四个工具的唯一真源：`bg_run` / `bg_tail` / `bg_stop` / `bg_list`，以及注入提示词的 snippet、guideline、description |
 | `test/bg-run.test.ts` | 每个场景起一个 bun 子进程跑真实扩展，断言轨迹而不是结论 |
 | `README.md` / `README.zh-CN.md` | 面向使用者的文档，两份都要跟着改 |
 

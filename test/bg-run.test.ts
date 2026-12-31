@@ -27,7 +27,7 @@ function scenario(body: string, out: object, env?: Record<string, string>) {
 		const pi = {
 			registerTool: (spec) => tools.set(spec.name, spec),
 			on: (ev, h) => { const l = handlers.get(ev) ?? []; l.push(h); handlers.set(ev, l); },
-			sendMessage: (msg) => sent.push(msg),
+			sendMessage: (msg, options) => sent.push({ ...msg, options }),
 		};
 		await mod.default(pi);
 		const bgRun = (params) => tools.get("bg_run").execute("call", params);
@@ -51,9 +51,9 @@ function scenario(body: string, out: object, env?: Record<string, string>) {
 
 const wait = (ms: number) => `await new Promise(r => setTimeout(r, ${ms}));`;
 
-test("registers five tools and two lifecycle handlers", () => {
+test("registers four tools and two lifecycle handlers", () => {
 	const r = scenario(`result = { tools: [...tools.keys()].sort(), hasStart: handlers.has("session_start"), hasShutdown: handlers.has("session_shutdown") }`, {});
-	assert.deepEqual(r.tools, ["bg_gc", "bg_list", "bg_run", "bg_stop", "bg_tail"]);
+	assert.deepEqual(r.tools, ["bg_list", "bg_run", "bg_stop", "bg_tail"]);
 	assert.equal(r.hasStart, true);
 	assert.equal(r.hasShutdown, true);
 });
@@ -86,31 +86,33 @@ test("every tool snippet names its bg_run association", () => {
 		{},
 	);
 	assert.match(r.snippets.bg_run, /outside the turn/);
-	for (const name of ["bg_tail", "bg_stop", "bg_list", "bg_gc"]) {
+	for (const name of ["bg_tail", "bg_stop", "bg_list"]) {
 		assert.match(r.snippets[name], /bg_run/);
 	}
 	assert.match(r.tailGuidelines, /bg_run/);
 });
 
-test("start receipt is identical in tui and print", () => {
+test("start receipt and schema are the same in every mode and carry no relay wake", () => {
 	const receipt = (mode: string) =>
 		scenario(
 			`
 		${startSession(mode)}
 		const run = await bgRun({ command: "sleep 30", timeoutSeconds: 60 });
-		result = { text: run.content[0].text };
+		result = { text: run.content[0].text, schema: JSON.stringify(tools.get("bg_run").parameters) };
 		await bgStop(run.details.id);
 		`,
 			{},
-			{ AGENT_RELAY_PLATFORM: "", AGENT_RELAY_CONVERSATION_ID: "" },
 		);
 	const tui = receipt("tui");
 	const print = receipt("print");
+	const rpc = receipt("rpc");
 	const normalize = (text: string) =>
 		text.replace(/pid \d+/g, "pid N").replace(/log \/\S+/g, "log PATH").replace(/\([0-9a-f]{8}\)/g, "(ID)");
 	assert.equal(normalize(tui.text), normalize(print.text));
+	assert.equal(normalize(tui.text), normalize(rpc.text));
 	assert.match(tui.text, /A finished job reports itself as its own message/);
-	assert.doesNotMatch(tui.text, /bg_tail it now|one-shot|will not come back/);
+	assert.doesNotMatch(tui.text, /wake|bg_tail it now|one-shot|will not come back/);
+	assert.doesNotMatch(tui.schema, /wakeOnExit/);
 });
 
 test("bg_tail returns the tail first, then only what was appended", () => {
@@ -364,132 +366,22 @@ const startSession = (mode: string, sessionKey = "sess-test") =>
 const shutdownSession = (mode: string) =>
 	`for (const h of handlers.get("session_shutdown") ?? []) await h({ type: "session_shutdown", reason: "quit" }, { mode: ${JSON.stringify(mode)} });`;
 
-test("print-mode shutdown keeps the task alive and writes a running ledger", { timeout: 30_000 }, async () => {
-	const r = scenario(
-		`
-		${startSession("print")}
+for (const mode of ["print", "json", "rpc"]) {
+	test(`${mode}-mode shutdown kills session tasks like tui`, { timeout: 30_000 }, async () => {
+		const r = scenario(
+			`
+		${startSession(mode)}
 		const run = await bgRun({ command: "sleep 20", name: "svc", timeoutSeconds: 60 });
 		await new Promise(res => setTimeout(res, 400));
-		${shutdownSession("print")}
-		await new Promise(res => setTimeout(res, 400));
-		const ledger = JSON.parse(await Bun.file(dir + "/" + run.details.id + ".json").text());
-		result = { alive: groupAlive(run.details.pid), status: ledger.status, ownerExitedAt: !!ledger.ownerExitedAt, reapPolicy: ledger.reapPolicy, mode: ledger.mode, text: run.content[0].text };
-		`,
-		{},
-	);
-	assert.equal(r.alive, true);
-	assert.equal(r.status, "running");
-	assert.equal(r.ownerExitedAt, true);
-	assert.equal(r.reapPolicy, "deadline");
-	assert.equal(r.mode, "print");
-	assert.doesNotMatch(r.text, /never returns to this turn/);
-	assert.match(r.text, /A finished job reports itself as its own message/);
-});
-
-test("tui shutdown still uses on-owner-exit policy and kills", { timeout: 30_000 }, async () => {
-	const r = scenario(
-		`
-		${startSession("tui")}
-		const run = await bgRun({ command: "sleep 20", name: "tui-svc", timeoutSeconds: 60 });
-		await new Promise(res => setTimeout(res, 400));
-		${shutdownSession("tui")}
+		${shutdownSession(mode)}
 		await new Promise(res => setTimeout(res, 600));
-		result = { alive: groupAlive(run.details.pid), text: run.content[0].text };
+		result = { alive: groupAlive(run.details.pid) };
 		`,
-		{},
-	);
-	assert.equal(r.alive, false);
-	assert.doesNotMatch(r.text, /will not come back to this turn/);
-});
-
-test("next session start reports a task that finished with no session attached", { timeout: 60_000 }, async () => {
-	const dir = join(tmpdir(), `bg-test-xproc-${process.pid}-${Date.now()}`);
-	mkdirSync(dir, { recursive: true });
-	const first = scenario(
-		`
-		${startSession("print", "sess-a")}
-		const run = await bgRun({ command: "sleep 1; echo done-xproc", name: "xproc", timeoutSeconds: 30 });
-		result = { id: run.details.id };
-		`,
-		{},
-		{ BG_RUN_DIR: dir },
-	);
-	await new Promise((res) => setTimeout(res, 2500));
-	const second = scenario(
-		`
-		${startSession("print", "sess-a")}
-		await new Promise(res => setTimeout(res, 300));
-		const list = await tools.get("bg_list").execute("call", {});
-		result = { pushed: sent.filter(m => /while no session was attached/.test(m.content)).length, listed: list.content[0].text };
-		`,
-		{},
-		{ BG_RUN_DIR: dir },
-	);
-	assert.equal(second.pushed, 1);
-	assert.match(second.listed, new RegExp(first.id));
-});
-
-test("completion is only reported to the session that owns the task", { timeout: 60_000 }, async () => {
-	const dir = join(tmpdir(), `bg-test-sess-${process.pid}-${Date.now()}`);
-	mkdirSync(dir, { recursive: true });
-	const first = scenario(
-		`
-		${startSession("print", "sess-owner")}
-		const run = await bgRun({ command: "sleep 1; echo done-sess", name: "sess", timeoutSeconds: 30 });
-		result = { id: run.details.id };
-		`,
-		{},
-		{ BG_RUN_DIR: dir },
-	);
-	await new Promise((res) => setTimeout(res, 2500));
-	const other = scenario(
-		`
-		${startSession("print", "sess-other")}
-		await new Promise(res => setTimeout(res, 300));
-		result = { pushed: sent.filter(m => /while no session was attached/.test(m.content)).length };
-		`,
-		{},
-		{ BG_RUN_DIR: dir },
-	);
-	assert.equal(other.pushed, 0);
-	const owner = scenario(
-		`
-		${startSession("print", "sess-owner")}
-		await new Promise(res => setTimeout(res, 300));
-		result = { pushed: sent.filter(m => /while no session was attached/.test(m.content)).length };
-		`,
-		{},
-		{ BG_RUN_DIR: dir },
-	);
-	assert.equal(owner.pushed, 1);
-	assert.ok(first.id);
-});
-
-test("session_start reaps on-owner-exit orphans whose owner is gone", { timeout: 30_000 }, async () => {
-	const r = scenario(
-		`
-		const { spawn } = await import("node:child_process");
-		const fs = await import("node:fs");
-		const proc = spawn("sleep", ["60"], { detached: true, stdio: "ignore" });
-		const id = "aaaabbbb";
-		const ledger = {
-			id, name: "orphan", command: "sleep 60", logPath: dir + "/" + id + ".log",
-			pid: proc.pid, pgid: proc.pid, startedAt: Date.now(), deadlineAt: Date.now() + 60000, timeoutSeconds: 60,
-			mode: "print", sessionKey: "gone", reapPolicy: "on-owner-exit",
-			owner: { pid: 4000001, mode: "print", sessionKey: "gone" },
-			status: "running", exitCode: null, signal: null, finishedAt: null, notified: false,
-		};
-		fs.writeFileSync(dir + "/" + id + ".json", JSON.stringify(ledger));
-		${startSession("print", "sess-new")}
-		await new Promise(res => setTimeout(res, 900));
-		const after = JSON.parse(fs.readFileSync(dir + "/" + id + ".json", "utf8"));
-		result = { alive: groupAlive(proc.pid), status: after.status };
-		`,
-		{},
-	);
-	assert.equal(r.alive, false);
-	assert.equal(r.status, "killed");
-});
+			{},
+		);
+		assert.equal(r.alive, false);
+	});
+}
 
 test("bg_tail reports no new output instead of throttling", { timeout: 30_000 }, async () => {
 	const r = scenario(
@@ -506,214 +398,45 @@ test("bg_tail reports no new output instead of throttling", { timeout: 30_000 },
 	assert.doesNotMatch(r.text, /throttl|one-shot|End your turn/);
 });
 
-const BARE_PATH = `${dirname(process.execPath)}:/usr/bin:/bin`;
-
-function fakeRelay(dir: string, script: string): string {
-	mkdirSync(dir, { recursive: true });
-	const path = join(dir, "agent-relay");
-	writeFileSync(path, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
-	return path;
-}
-
-const RECORDING_RELAY = [
-	"{ printf 'argv %s\\n' \"$*\" >> \"$WAKE_RECORD\"; }",
-	'cat >> "$WAKE_RECORD"',
-	"printf '---\\n' >> \"$WAKE_RECORD\"",
-	'[ -n "$FAKE_STDERR" ] && printf \'%s\\n\' "$FAKE_STDERR" >&2',
-	'exit ${FAKE_RC:-0}',
-].join("\n");
-
-function wakeFixture(extra: Record<string, string> = {}) {
-	const dir = join(tmpdir(), `bg-wake-${process.pid}-${Math.random().toString(16).slice(2, 10)}`);
+test("a finished task reports in-process even inside a relay-shaped environment", { timeout: 30_000 }, async () => {
+	const dir = join(tmpdir(), `bg-relay-shaped-${process.pid}-${Date.now()}`);
 	const bin = join(dir, "bin");
-	fakeRelay(bin, RECORDING_RELAY);
+	mkdirSync(bin, { recursive: true });
+	const record = join(dir, "calls.txt");
+	writeFileSync(join(bin, "agent-relay"), `#!/bin/sh\necho called >> ${JSON.stringify(record)}\n`, { mode: 0o755 });
 	const bg = join(dir, "bg");
 	mkdirSync(bg, { recursive: true });
-	const record = join(dir, "wake-record.txt");
-	return {
-		dir,
-		bin,
-		bg,
-		record,
-		env: {
-			BG_RUN_DIR: bg,
-			WAKE_RECORD: record,
-			...extra,
-		} as Record<string, string>,
-	};
-}
-
-const ledgerOf = (bg: string, id: string) =>
-	JSON.parse(readFileSync(join(bg, `${id}.json`), "utf8")) as { wake?: string; wakeNote?: string; logPath: string };
-const wakeFileOf = (bg: string, id: string) => {
-	try {
-		return readFileSync(join(bg, `${id}.wake`), "utf8").trim();
-	} catch {
-		return null;
-	}
-};
-
-test("TC-BW1 a task that outlives its job schedules one wake round into the same conversation", { timeout: 60_000 }, async () => {
-	const w = wakeFixture({ AGENT_RELAY_PLATFORM: "fake", AGENT_RELAY_CONVERSATION_ID: "42" });
-	w.env.PATH = `${w.bin}:${process.env.PATH ?? ""}`;
-	const started = scenario(
-		`
-		${startSession("print", "sess-wake")}
-		const run = await bgRun({ command: "sleep 2; echo tail-line", name: "wake-me", timeoutSeconds: 30 });
-		result = { id: run.details.id, receipt: run.content[0].text };
-		`,
-		{},
-		w.env,
-	);
-	await new Promise((res) => setTimeout(res, 4500));
-	const record = readFileSync(w.record, "utf8");
-	assert.match(record, new RegExp(`^argv schedule --name bg-${started.id} --in 0s --join$`, "m"));
-	assert.match(record, new RegExp(`后台任务 wake-me \\(${started.id}\\) 已结束（rc=0，耗时 \\d+s`));
-	assert.doesNotMatch(record, /这不是用户发言|上一轮 job 退出之后/);
-	assert.match(record, /bg_tail [0-9a-f]{8}/);
-	assert.match(record, /tail-line/);
-	assert.equal(wakeFileOf(w.bg, started.id), "0");
-	assert.match(started.receipt, /wake=on/);
-	assert.equal(ledgerOf(w.bg, started.id).wake, "on");
-});
-
-test("TC-BW2 a task that ends while its job is still alive is still reported, and relay merges it", { timeout: 60_000 }, async () => {
-	const w = wakeFixture({ PATH: BARE_PATH, AGENT_RELAY_PLATFORM: "fake", AGENT_RELAY_CONVERSATION_ID: "42" });
-	w.env.PATH = `${w.bin}:${BARE_PATH}`;
 	const r = scenario(
 		`
-		${startSession("print", "sess-alive")}
-		const run = await bgRun({ command: "sleep 1", name: "short", timeoutSeconds: 30 });
-		await new Promise(res => setTimeout(res, 2200));
-		result = { id: run.details.id, receipt: run.content[0].text };
+		${startSession("rpc", "sess-relay")}
+		const run = await bgRun({ command: "sleep 1; echo tail-line", name: "wake-me", timeoutSeconds: 30 });
+		await new Promise(res => setTimeout(res, 2500));
+		const pushed = sent.find(m => m.customType === "minimal-bg");
+		result = { id: run.details.id, pushed, files: (await import("node:fs")).readdirSync(dir) };
 		`,
 		{},
-		w.env,
+		{
+			BG_RUN_DIR: bg,
+			PATH: `${bin}:${process.env.PATH ?? ""}`,
+			AGENT_RELAY_PLATFORM: "fake",
+			AGENT_RELAY_CONVERSATION_ID: "42",
+			AGENT_RELAY_LOOP_ROUND_ID: "7",
+		},
 	);
-	assert.match(r.receipt, /wake=on/);
-	const record = readFileSync(w.record, "utf8");
-	assert.match(record, new RegExp(`^argv schedule --name bg-${r.id} --in 0s --join$`, "m"));
-	assert.equal(wakeFileOf(w.bg, r.id), "0");
-	assert.equal(ledgerOf(w.bg, r.id).wake, "on");
+	assert.ok(r.pushed, "the in-process completion message is sent");
+	assert.match(r.pushed.content, /Background task wake-me \([0-9a-f]{8}\) completed with exit code 0/);
+	assert.match(r.pushed.content, /tail-line/);
+	assert.deepEqual(r.pushed.options, { triggerTurn: true, deliverAs: "steer" });
+	assert.equal(existsSync(record), false, "agent-relay CLI is never called");
+	assert.ok(!r.files.some((name: string) => /\.(json|exit|wake)$/.test(name)), `no cross-process state files: ${r.files}`);
 });
 
-test("TC-BW3 wakeOnExit false keeps the conversation out of it", { timeout: 60_000 }, async () => {
-	const w = wakeFixture({ AGENT_RELAY_PLATFORM: "fake", AGENT_RELAY_CONVERSATION_ID: "42" });
-	w.env.PATH = `${w.bin}:${process.env.PATH ?? ""}`;
-	const started = scenario(
-		`
-		${startSession("print", "sess-off")}
-		const run = await bgRun({ command: "sleep 1; echo done", name: "off-me", wakeOnExit: false, timeoutSeconds: 30 });
-		result = { id: run.details.id, receipt: run.content[0].text };
-		`,
+test("prompt text and tool surface contain no relay wake or orphan machinery", { timeout: 15_000 }, async () => {
+	const r = scenario(
+		`result = { all: [...tools.values()].map(t => [t.name, t.description, (t.promptGuidelines ?? []).join(" "), JSON.stringify(t.parameters)].join(" ")).join(" ") }`,
 		{},
-		w.env,
 	);
-	await new Promise((res) => setTimeout(res, 3000));
-	assert.match(started.receipt, /wake=off/);
-	assert.equal(ledgerOf(w.bg, started.id).wake, "off");
-	assert.equal(wakeFileOf(w.bg, started.id), null);
-	assert.equal(existsSync(w.record), false);
-});
-
-test("TC-BW4 an interactive session neither wakes nor logs a wake line", { timeout: 60_000 }, async () => {
-	const w = wakeFixture({ PATH: BARE_PATH, AGENT_RELAY_PLATFORM: "", AGENT_RELAY_CONVERSATION_ID: "" });
-	w.env.PATH = `${w.bin}:${process.env.PATH ?? ""}`;
-	const started = scenario(
-		`
-		${startSession("print", "sess-plain")}
-		const run = await bgRun({ command: "sleep 1; echo done", name: "plain", timeoutSeconds: 30 });
-		result = { id: run.details.id, receipt: run.content[0].text };
-		`,
-		{},
-		w.env,
-	);
-	await new Promise((res) => setTimeout(res, 3000));
-	assert.match(started.receipt, /wake=off/);
-	assert.equal(ledgerOf(w.bg, started.id).wake, "off");
-	assert.equal(wakeFileOf(w.bg, started.id), null);
-	assert.equal(existsSync(w.record), false);
-	assert.doesNotMatch(readFileSync(ledgerOf(w.bg, started.id).logPath, "utf8"), /wake:/);
-});
-
-test("TC-BW5 no agent-relay on PATH is reported at once and skipped at exit", { timeout: 60_000 }, async () => {
-	const w = wakeFixture({ PATH: BARE_PATH, AGENT_RELAY_PLATFORM: "fake", AGENT_RELAY_CONVERSATION_ID: "42" });
-	const started = scenario(
-		`
-		${startSession("print", "sess-nocli")}
-		const run = await bgRun({ command: "sleep 1; echo done", name: "nocli", timeoutSeconds: 30 });
-		result = { id: run.details.id, receipt: run.content[0].text };
-		`,
-		{},
-		w.env,
-	);
-	await new Promise((res) => setTimeout(res, 3000));
-	assert.match(started.receipt, /唤醒不可用/);
-	assert.match(started.receipt, /wake=unavailable/);
-	assert.equal(ledgerOf(w.bg, started.id).wake, "unavailable");
-	assert.equal(wakeFileOf(w.bg, started.id), null);
-	assert.doesNotMatch(readFileSync(ledgerOf(w.bg, started.id).logPath, "utf8"), /wake:/);
-});
-
-test("TC-BW6 a CLI that disappears before the task ends records cli-missing", { timeout: 60_000 }, async () => {
-	const w = wakeFixture({ PATH: BARE_PATH, AGENT_RELAY_PLATFORM: "fake", AGENT_RELAY_CONVERSATION_ID: "42" });
-	const cli = join(w.bin, "agent-relay");
-	w.env.PATH = `${w.bin}:${BARE_PATH}`;
-	const started = scenario(
-		`
-		${startSession("print", "sess-vanish")}
-		const fs = await import("node:fs");
-		const run = await bgRun({ command: "sleep 2", name: "vanish", timeoutSeconds: 30 });
-		fs.unlinkSync(${JSON.stringify(cli)});
-		result = { id: run.details.id, receipt: run.content[0].text };
-		`,
-		{},
-		w.env,
-	);
-	await new Promise((res) => setTimeout(res, 4500));
-	assert.match(started.receipt, /wake=on/);
-	assert.equal(wakeFileOf(w.bg, started.id), "127");
-	const log = readFileSync(ledgerOf(w.bg, started.id).logPath, "utf8");
-	assert.match(log, /wake: cli-missing/);
-	assert.match(log, /wake: rc=127/);
-	assert.equal(existsSync(w.record), false);
-});
-
-test("TC-BW7 a down daemon is retried three times, a refusal is not", { timeout: 60_000 }, async () => {
-	const down = wakeFixture({ PATH: BARE_PATH, AGENT_RELAY_PLATFORM: "fake", AGENT_RELAY_CONVERSATION_ID: "42", BG_RUN_WAKE_RETRY_SECONDS: "1", FAKE_RC: "1" });
-	down.env.PATH = `${down.bin}:${BARE_PATH}`;
-	const first = scenario(
-		`
-		${startSession("print", "sess-down")}
-		const run = await bgRun({ command: "sleep 1", name: "down", timeoutSeconds: 30 });
-		result = { id: run.details.id };
-		`,
-		{},
-		down.env,
-	);
-	await new Promise((res) => setTimeout(res, 6000));
-	assert.equal(wakeFileOf(down.bg, first.id), "1");
-	const downLog = readFileSync(ledgerOf(down.bg, first.id).logPath, "utf8");
-	assert.equal(downLog.match(/^wake: rc=1 /gm)?.length, 3);
-	assert.match(downLog, /wake: daemon-down/);
-
-	const refused = wakeFixture({ PATH: BARE_PATH, AGENT_RELAY_PLATFORM: "fake", AGENT_RELAY_CONVERSATION_ID: "42", BG_RUN_WAKE_RETRY_SECONDS: "1", FAKE_RC: "3", FAKE_STDERR: "refused: name-taken" });
-	refused.env.PATH = `${refused.bin}:${BARE_PATH}`;
-	const second = scenario(
-		`
-		${startSession("print", "sess-refused")}
-		const run = await bgRun({ command: "sleep 1", name: "refused", timeoutSeconds: 30 });
-		result = { id: run.details.id };
-		`,
-		{},
-		refused.env,
-	);
-	await new Promise((res) => setTimeout(res, 4000));
-	assert.equal(wakeFileOf(refused.bg, second.id), "3");
-	const refusedLog = readFileSync(ledgerOf(refused.bg, second.id).logPath, "utf8");
-	assert.equal(refusedLog.match(/^wake: rc=3 /gm)?.length, 1);
-	assert.match(refusedLog, /refused: name-taken/);
-	assert.match(refusedLog, /wake: refused/);
+	assert.doesNotMatch(r.all, /agent-relay|AGENT_RELAY|wakeOnExit|wake=|orphan|earlier session|reap policy/i);
 });
 
 test("bg_list id= returns that one task and rejects an ambiguous prefix", { timeout: 30_000 }, async () => {
@@ -739,93 +462,25 @@ test("bg_list id= returns that one task and rejects an ambiguous prefix", { time
 	assert.match(r.missing, /No task found for id deadbeef/);
 });
 
-test("bg_list hides finished tasks from other sessions unless all=true", { timeout: 60_000 }, async () => {
-	const dir = join(tmpdir(), `bg-test-scope-${process.pid}-${Date.now()}`);
-	mkdirSync(dir, { recursive: true });
-	const first = scenario(
-		`
-		${startSession("print", "sess-a")}
-		const run = await bgRun({ command: "sleep 1; echo done-scope", name: "scope", timeoutSeconds: 30 });
-		result = { id: run.details.id };
-		`,
-		{},
-		{ BG_RUN_DIR: dir },
-	);
-	await new Promise((res) => setTimeout(res, 2500));
-	const other = scenario(
-		`
-		${startSession("print", "sess-b")}
-		const def = await tools.get("bg_list").execute("call", {});
-		const all = await tools.get("bg_list").execute("call", { all: true });
-		result = { def: def.content[0].text, all: all.content[0].text };
-		`,
-		{},
-		{ BG_RUN_DIR: dir },
-	);
-	assert.doesNotMatch(other.def, new RegExp(first.id));
-	assert.match(other.all, new RegExp(first.id));
-	const own = scenario(
-		`
-		${startSession("print", "sess-a")}
-		const def = await tools.get("bg_list").execute("call", {});
-		result = { def: def.content[0].text };
-		`,
-		{},
-		{ BG_RUN_DIR: dir },
-	);
-	assert.match(own.def, new RegExp(first.id));
-});
-
-test("bg_list keeps a running task from another session in the default scope", { timeout: 30_000 }, async () => {
-	const r = scenario(
-		`
-		const { spawn } = await import("node:child_process");
-		const fs = await import("node:fs");
-		const proc = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
-		const id = "ccccdddd";
-		const ledger = {
-			id, name: "other-session-service", command: "sleep 30", logPath: dir + "/" + id + ".log",
-			pid: proc.pid, pgid: proc.pid, startedAt: Date.now(), deadlineAt: Date.now() + 60000, timeoutSeconds: 60,
-			mode: "print", sessionKey: "other-sess", reapPolicy: "deadline",
-			owner: { pid: proc.pid, mode: "print", sessionKey: "other-sess" },
-			status: "running", exitCode: null, signal: null, finishedAt: null, notified: false,
-		};
-		fs.writeFileSync(dir + "/" + id + ".json", JSON.stringify(ledger));
-		${startSession("print", "sess-now")}
-		const list = await tools.get("bg_list").execute("call", {});
-		result = { text: list.content[0].text, pid: proc.pid };
-		try { process.kill(-proc.pid, "SIGKILL"); } catch {}
-		`,
-		{},
-	);
-	assert.match(r.text, /ccccdddd/);
-	assert.match(r.text, /other-session-service/);
-});
-
 test("bg_list caps the listing and says how many it withheld", { timeout: 30_000 }, async () => {
 	const r = scenario(
 		`
-		const fs = await import("node:fs");
-		for (let i = 0; i < 30; i++) {
-			const id = String(i).padStart(8, "0");
-			fs.writeFileSync(dir + "/" + id + ".json", JSON.stringify({
-				id, name: "job" + i, command: "true", logPath: dir + "/" + id + ".log",
-				pid: 4000000 + i, startedAt: Date.now() - i * 1000, deadlineAt: 0, timeoutSeconds: 60,
-				mode: "print", sessionKey: "sess-cap", reapPolicy: "deadline",
-				status: "exited", exitCode: 0, signal: null, finishedAt: Date.now(), notified: true,
-			}));
+		${startSession("rpc", "sess-cap")}
+		const ids = [];
+		for (let i = 0; i < 22; i++) {
+			const run = await bgRun({ command: "sleep 30", name: "job" + i, timeoutSeconds: 60 });
+			ids.push(run.details.id);
 		}
-		${startSession("print", "sess-cap")}
 		const list = await tools.get("bg_list").execute("call", {});
 		result = { text: list.content[0].text };
+		for (const id of ids) await bgStop(id);
 		`,
 		{},
 	);
 	const rows = r.text.split("\n").filter((line) => /^[0-9a-f]{8}  /.test(line));
 	assert.equal(rows.length, 20);
-	assert.match(r.text, /30 task\(s\)/);
-	assert.match(r.text, /… 10 more not shown/);
-	assert.match(r.text, /all=true/);
+	assert.match(r.text, /22 task\(s\)/);
+	assert.match(r.text, /… 2 more not shown/);
 });
 
 test("every guideline names the tool it governs", { timeout: 30_000 }, async () => {
@@ -833,7 +488,7 @@ test("every guideline names the tool it governs", { timeout: 30_000 }, async () 
 		`result = { all: Object.fromEntries([...tools.entries()].map(([n, t]) => [n, t.promptGuidelines ?? []])) }`,
 		{},
 	);
-	const names = ["bg_run", "bg_tail", "bg_stop", "bg_list", "bg_gc", "bash"];
+	const names = ["bg_run", "bg_tail", "bg_stop", "bg_list", "bash"];
 	let count = 0;
 	for (const [tool, guidelines] of Object.entries(r.all)) {
 		for (const guideline of guidelines) {
@@ -856,15 +511,4 @@ test("bg_run states one foreground criterion covering duration, unknown duration
 	assert.match(merged, /unknown duration/);
 	assert.match(merged, /only matters once the command has finished/);
 	assert.match(merged, /before your next decision/);
-});
-
-test("bg_gc carries the when-to-run policy in its guidelines, not its description", { timeout: 30_000 }, async () => {
-	const r = scenario(
-		`result = { desc: tools.get("bg_gc").description, guidelines: tools.get("bg_gc").promptGuidelines ?? [] }`,
-		{},
-	);
-	assert.ok(r.guidelines.length > 0, "bg_gc needs a guideline naming bg_gc");
-	assert.match(r.guidelines.join(" "), /bg_list/);
-	assert.doesNotMatch(r.desc, /session start/i);
-	assert.doesNotMatch(r.desc, /could not reach/);
 });
