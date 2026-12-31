@@ -87,7 +87,7 @@ function shellQuote(value: string): string {
 function groupAlive(pgid: number | undefined): boolean {
 	if (pgid === undefined) return false;
 	try {
-		process.kill(-pgid, 0);
+		process.kill(process.platform === "win32" ? pgid : -pgid, 0);
 		return true;
 	} catch (error) {
 		return (error as NodeJS.ErrnoException).code === "EPERM";
@@ -111,6 +111,12 @@ function taskStatus(task: Task): TaskStatus {
 
 function killGroup(pgid: number | undefined): void {
 	if (pgid === undefined) return;
+	if (process.platform === "win32") {
+		try {
+			spawnSync("taskkill", ["/PID", String(pgid), "/T", "/F"], { stdio: "ignore" });
+		} catch {}
+		return;
+	}
 	try {
 		process.kill(-pgid, "SIGTERM");
 	} catch {}
@@ -277,7 +283,7 @@ export default function (pi: ExtensionAPI) {
 			const timeoutSeconds = Math.min(Math.max(params.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS, 1), MAX_TIMEOUT_SECONDS);
 			const shell = resolveShell();
 			const logPath = join(dir, `${new Date().toISOString().replace(/[:.]/g, "-")}-${id}.log`);
-			const logFd = openSync(logPath, "a");
+			const logFd = openSync(logPath, "w");
 			const startedAt = Date.now();
 			const usesTimeout = supportsForegroundTimeout();
 			const inner = usesTimeout
